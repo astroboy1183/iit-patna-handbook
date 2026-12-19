@@ -1,0 +1,146 @@
+name: Update handbook
+
+# Keeps https://jayanthappalla.com/iit-patna-handbook/ in line with the course repo
+# (astroboy1183/iit-patna-certification-course), like the progress dashboard:
+#   - repository_dispatch: sent by the course repo on every push. Files already written about
+#     appear at once; newly pushed code gets walkthroughs written by Claude first.
+#   - schedule: hourly fallback that rebuilds the page (no Claude).
+#   - workflow_dispatch: a manual run (Actions tab, or gh workflow run update.yml).
+# The handbook source lives in the private repo astroboy1183/iit-patna-handbook-source.
+# Secrets in this repo:
+#   HANDBOOK_TOKEN           fine-grained token, Contents read and write on iit-patna-handbook-source
+#   CLAUDE_CODE_OAUTH_TOKEN  from `claude setup-token`; without it new files wait undocumented
+on:
+  repository_dispatch:
+    types: [course-updated]
+  schedule:
+    - cron: "41 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+
+concurrency:
+  group: handbook
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      HB_PUSHED_REF: HEAD
+    steps:
+      - name: Check the setup
+        id: setup
+        env:
+          HANDBOOK_TOKEN: ${{ secrets.HANDBOOK_TOKEN }}
+        run: |
+          if [ -z "$HANDBOOK_TOKEN" ]; then
+            echo "::warning::No HANDBOOK_TOKEN secret yet, so the handbook source cannot be read. Skipping."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out the handbook source (private)
+        if: steps.setup.outputs.ready == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: astroboy1183/iit-patna-handbook-source
+          token: ${{ secrets.HANDBOOK_TOKEN }}
+          path: source
+          persist-credentials: false
+
+      - name: Check out this site repo
+        if: steps.setup.outputs.ready == 'true'
+        uses: actions/checkout@v7
+        with:
+          path: source/publish
+          persist-credentials: false
+
+      - name: Check out the course repo
+        if: steps.setup.outputs.ready == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: astroboy1183/iit-patna-certification-course
+          path: course
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Put the repos where the tools expect them
+        if: steps.setup.outputs.ready == 'true'
+        run: |
+          mkdir -p ~/projects
+          ln -s "$GITHUB_WORKSPACE/course" ~/projects/iit-patna
+          ln -s "$GITHUB_WORKSPACE/source" ~/projects/iit-patna-handbook
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          echo "Course repo at $(git -C course log -1 --format='%h %s')"
+
+      - name: Find pushed files the handbook does not cover yet
+        if: steps.setup.outputs.ready == 'true'
+        id: scan
+        run: |
+          python3 -I source/tools/hb.py scan
+          pending=$(python3 -I source/tools/hb.py scan --json | python3 -I -c 'import json, sys; r = json.load(sys.stdin); print(sum(len(r[k]) for k in ("new", "changed", "removed", "theory_new", "theory_changed")))')
+          echo "pending=$pending" >> "$GITHUB_OUTPUT"
+
+      - name: Write walkthroughs with Claude
+        # Only for pushes and manual runs, so a file Claude cannot document is not retried hourly.
+        if: >-
+          steps.setup.outputs.ready == 'true' && steps.scan.outputs.pending != '0' &&
+          github.event_name != 'schedule'
+        continue-on-error: true
+        timeout-minutes: 200
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+            echo "::warning::No CLAUDE_CODE_OAUTH_TOKEN secret, so newly pushed files stay undocumented for now."
+            exit 0
+          fi
+          npm install -g --silent @anthropic-ai/claude-code
+          cd ~/projects/iit-patna-handbook
+          claude -p "Read ~/projects/iit-patna-handbook/UPDATE.md and follow it. You are running in GitHub Actions: an unattended run after a push to the course repo. Never ask questions, do not run course code, and stop after step 5; the workflow saves the source and rebuilds the website." \
+            --allowedTools \
+              "Agent" "Read" "Glob" "Grep" \
+              "Edit(~/projects/iit-patna-handbook/**)" "Write(~/projects/iit-patna-handbook/**)" \
+              "Edit(//home/runner/work/**)" "Write(//home/runner/work/**)" \
+              "Bash(python3:*)" "Bash(cd:*)" \
+              "Bash(grep:*)" "Bash(ls:*)" "Bash(cat:*)" "Bash(head:*)" "Bash(tail:*)" "Bash(wc:*)" \
+              "Bash(sed -n:*)" "Bash(find:*)" "Bash(diff:*)" "Bash(mkdir:*)" "Bash(mv:*)" \
+            --disallowedTools \
+              "Read(**/.env)" "Read(**/.env.*)" "Bash(git:*)" "Bash(curl:*)" "Bash(wget:*)" \
+              "WebFetch" "WebSearch"
+
+      - name: Save the handbook source
+        if: steps.setup.outputs.ready == 'true'
+        env:
+          HANDBOOK_TOKEN: ${{ secrets.HANDBOOK_TOKEN }}
+        run: |
+          cd source
+          python3 -I tools/hb.py check
+          test "$(stat -c %s index.html)" -gt 1000000
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Source unchanged."
+          else
+            git commit -q -m "Document files pushed to the course repo at $(git -C ../course rev-parse --short HEAD)"
+            git push -q "https://x-access-token:${HANDBOOK_TOKEN}@github.com/astroboy1183/iit-patna-handbook-source.git" HEAD:main
+            echo "Saved the source."
+          fi
+
+      - name: Rebuild the website
+        if: steps.setup.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git -C source/publish remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          out=$(python3 -I source/tools/hb.py site)
+          echo "$out"
+          case "$out" in
+            *Pushed*) gh api -X POST "repos/${GITHUB_REPOSITORY}/pages/builds" --silent \
+                        || echo "::warning::Could not request a Pages build; the push itself usually starts one." ;;
+          esac

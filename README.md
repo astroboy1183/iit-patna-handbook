@@ -4,4 +4,4 @@ Study handbook for the IIT Patna *Generative AI & Agentic AI for Developers* cer
 
 Read it at **https://jayanthappalla.com/iit-patna-handbook/**
 
-The page covers exactly what is pushed to the course repo and updates when new code is pushed.
+It covers exactly what is pushed to the course repo. Every push there triggers the [Update handbook](.github/workflows/update.yml) workflow, which documents newly pushed code and rebuilds the page; an hourly run is the fallback.
