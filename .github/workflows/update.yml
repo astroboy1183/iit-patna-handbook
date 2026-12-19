@@ -16,6 +16,11 @@ on:
   schedule:
     - cron: "41 * * * *"
   workflow_dispatch:
+    inputs:
+      claude_check:
+        description: "Only check that GitHub can sign in to Claude (a one-word reply)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -87,11 +92,22 @@ jobs:
           pending=$(python3 -I source/tools/hb.py scan --json | python3 -I -c 'import json, sys; r = json.load(sys.stdin); print(sum(len(r[k]) for k in ("new", "changed", "removed", "theory_new", "theory_changed")))')
           echo "pending=$pending" >> "$GITHUB_OUTPUT"
 
+      - name: Check that GitHub can sign in to Claude
+        if: steps.setup.outputs.ready == 'true' && inputs.claude_check
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          npm install -g --silent @anthropic-ai/claude-code
+          reply=$(claude -p "Reply with the single word OK and nothing else.")
+          echo "Claude replied: $reply"
+          case "$reply" in *OK*) ;; *) exit 1 ;; esac
+
       - name: Write walkthroughs with Claude
+        id: claude
         # Only for pushes and manual runs, so a file Claude cannot document is not retried hourly.
         if: >-
           steps.setup.outputs.ready == 'true' && steps.scan.outputs.pending != '0' &&
-          github.event_name != 'schedule'
+          github.event_name != 'schedule' && !inputs.claude_check
         continue-on-error: true
         timeout-minutes: 200
         env:
@@ -144,3 +160,10 @@ jobs:
             *Pushed*) gh api -X POST "repos/${GITHUB_REPOSITORY}/pages/builds" --silent \
                         || echo "::warning::Could not request a Pages build; the push itself usually starts one." ;;
           esac
+
+      - name: Flag a failed Claude run
+        # The website above is rebuilt either way; this turns the run red so GitHub emails you.
+        if: steps.claude.outcome == 'failure'
+        run: |
+          echo "::error::Claude could not finish writing walkthroughs; newly pushed files may be undocumented. See the 'Write walkthroughs with Claude' step."
+          exit 1
